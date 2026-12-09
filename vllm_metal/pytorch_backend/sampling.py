@@ -11,6 +11,8 @@
 # https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/sample/ops/topk_topp_sampler.py#L198-L219
 # Logit-bias wrapper, rebound because its launcher calls triton.next_power_of_2:
 # https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/logit_bias.py#L303-L349
+# Penalties wrappers, rebound because upstream uses Triton bincount/penalty kernels:
+# https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/penalties.py#L186-L295
 # ruff: noqa: N803
 
 from functools import cache
@@ -21,6 +23,7 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
 from vllm_metal import envs
 from vllm_metal.metal.build import prepare_metallib
+from vllm_metal.pytorch_backend.runtime import cpu_mirror
 
 # Upstream's vocabulary block; the shader reduces one block per threadgroup.
 _BLOCK_SIZE = 1024
@@ -195,6 +198,92 @@ def apply_logit_bias(
             restored = rows.scatter(1, safe_ids, restore_vals)
             rows = torch.where(should_restore[:, None], restored, rows)
         logits[active] = rows
+
+
+def bincount(
+    expanded_idx_mapping: torch.Tensor,
+    all_token_ids: torch.Tensor,
+    prompt_len: torch.Tensor,
+    prefill_len: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_counts: torch.Tensor,
+    max_prefill_len: int,
+) -> None:
+    """Populate packed prompt bitmasks and output token counts on MPS."""
+    slots = cpu_mirror(expanded_idx_mapping).tolist()
+    prompts = cpu_mirror(prompt_len)
+    prefills = cpu_mirror(prefill_len)
+    ids = all_token_ids[slots, :max_prefill_len].cpu().long()
+    bits = 1 << torch.arange(32, dtype=torch.int64)
+    for row, slot in enumerate(slots):
+        prompt_end, end = int(prompts[slot]), int(prefills[slot])
+        mask = torch.zeros(prompt_bin_mask.shape[1] * 32, dtype=torch.int64)
+        mask[ids[row, :prompt_end]] = 1
+        prompt_bin_mask[slot].copy_((mask.view(-1, 32) * bits).sum(-1).to(torch.int32))
+        output_bin_counts[slot].copy_(
+            torch.bincount(
+                ids[row, prompt_end:end], minlength=output_bin_counts.shape[1]
+            )
+        )
+
+
+def apply_penalties(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    token_ids: torch.Tensor | None,
+    expanded_local_pos: torch.Tensor | None,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_counts: torch.Tensor,
+) -> None:
+    """Apply repetition, frequency, and presence penalties in place on MPS."""
+    if logits.shape[0] == 0:
+        return
+    slots = expanded_idx_mapping.long()
+    rep = repetition_penalty[slots]
+    freq = frequency_penalty[slots]
+    pres = presence_penalty[slots]
+    active = torch.nonzero(
+        (rep != 1.0) | (freq != 0.0) | (pres != 0.0), as_tuple=False
+    ).flatten()
+    if active.numel() == 0:
+        return
+
+    active_slots = slots[active]
+    output_counts = output_bin_counts[active_slots]
+    if expanded_local_pos is not None and token_ids is not None:
+        active_pos = expanded_local_pos[active]
+        max_local = int(active_pos.amax().item())
+        if max_local > 0:
+            # Count earlier draft tokens in speculative verification windows.
+            start_idx = active - active_pos.long()
+            offsets = torch.arange(max_local, device=logits.device)[None, :]
+            valid = offsets < active_pos[:, None]
+            prev_pos = (start_idx[:, None] + offsets + 1).clamp_max(
+                token_ids.shape[0] - 1
+            )
+            prev_tokens = token_ids[prev_pos].long().clamp_min(0)
+            output_counts = output_counts.clone()
+            output_counts.scatter_add_(1, prev_tokens, valid.to(output_counts.dtype))
+
+    row_logits = logits[active].float()
+    seen_output = output_counts > 0
+    shifts = torch.arange(32, dtype=torch.int32, device=logits.device)
+    seen_prompt = (
+        ((prompt_bin_mask[active_slots, :, None] >> shifts) & 1)
+        .reshape(active_slots.numel(), -1)[:, : logits.shape[-1]]
+        .bool()
+    )
+    scale = torch.where(seen_prompt | seen_output, rep[active, None], 1.0)
+    row_logits = torch.where(row_logits > 0, row_logits / scale, row_logits * scale)
+    row_logits = (
+        row_logits
+        - freq[active, None] * output_counts
+        - pres[active, None] * seen_output
+    )
+    logits[active] = row_logits.to(logits.dtype)
 
 
 def gumbel_sample(
